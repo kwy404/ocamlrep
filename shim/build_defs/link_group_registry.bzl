@@ -6,5 +6,5 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-def is_buck2():
-    return True
+EVICT_FBCODE_DEFAULT_DEV_GROUP_MAP = None
+PYTHON_EXTREME_LINK_GROUP_THRESHOLD = None

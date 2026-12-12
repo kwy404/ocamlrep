@@ -10,6 +10,7 @@ use ocamlrep_ocamlpool::ocaml_ffi;
 use ocamlrep_ocamlpool::ocaml_registered_function;
 
 unsafe extern "C" {
+    fn caml_alloc_shr(size: usize, tag: std::os::raw::c_uint) -> usize;
     fn ocamlpool_enter();
     fn ocamlpool_reserve_block(tag: std::os::raw::c_int, size: usize) -> usize;
     fn ocamlpool_leave();
@@ -17,13 +18,23 @@ unsafe extern "C" {
 
 // This test attempts to catch off by one issues in ocamlpool.c
 
-// Magic constant needs to fulfill two requirements:
-// Needs to be above the OCAMLPOOL_DEFAULT_SIZE constant in ocamlpool.h
-//   This requirement is easy to fulfill
-// Needs to be the exact size of memory block allocated by ocamlpool_reserve_block
-//   which is given by the Chunk_size call in chunk_alloc in ocamlpool.c
-//   This requirement requires some magic
+// Reserve a large block through `ocamlpool_reserve_block` to exercise the
+// shared-heap allocation path (this crashes on an off-by-one error).
 const MAGIC_MEMORY_SIZE: usize = 1053183;
+
+/// # Safety
+/// `block` must be a fresh OCaml block with exactly `words` fields, and the
+/// caller must prevent the GC from running until the fields are initialized.
+unsafe fn initialize_and_read_header(block: usize, words: usize) -> usize {
+    let fields = block as *mut usize;
+    // SAFETY: an OCaml block has one header word immediately before its fields.
+    unsafe {
+        for index in 0..words {
+            fields.add(index).write(1); // Val_unit
+        }
+        fields.sub(1).read()
+    }
+}
 
 ocaml_registered_function! {
     fn f_unit_to_unit();
@@ -39,6 +50,28 @@ ocaml_ffi! {
             ocamlpool_reserve_block(0, MAGIC_MEMORY_SIZE);
             ocamlpool_leave();
         }
+    }
+
+    fn test_allocation_matches_runtime(words: usize) -> usize {
+        // SAFETY: this test is single-domain, and neither allocation processes
+        // pending actions. Both blocks are initialized immediately, and no GC
+        // can run between the header reads.
+        let (runtime_header, pool_header) = unsafe {
+            let runtime_block = caml_alloc_shr(words, 0);
+            let runtime_header = initialize_and_read_header(runtime_block, words);
+
+            ocamlpool_enter();
+            let pool_block = ocamlpool_reserve_block(0, words);
+            let pool_header = initialize_and_read_header(pool_block, words);
+            ocamlpool_leave();
+
+            (runtime_header, pool_header)
+        };
+        assert_eq!(
+            pool_header, runtime_header,
+            "ocamlpool must preserve the runtime's allocation colour for {words} words"
+        );
+        runtime_header
     }
 
     fn test_call_ocaml_from_rust() {

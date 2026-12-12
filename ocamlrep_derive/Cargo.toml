@@ -18,9 +18,9 @@ proc-macro = true
 [dependencies]
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
-syn = { version = "3.0.6", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn = { version = "3.0.10", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 synstructure = "0.14.0"
 
 [dev-dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 macro_test_util = { path = "../macro_test_util" }

@@ -6,48 +6,13 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@prelude//utils:buckconfig.bzl", "read_bool")
-load("@prelude//utils:selects.bzl", "selects")
 # @lint-ignore-every FBCODEBZLADDLOADS
 
-load("@prelude//utils:type_defs.bzl", "is_dict", "is_list", "is_select", "is_tuple")
-load("@shim//build_defs:auto_headers.bzl", "AutoHeaders", "get_auto_headers")
+load("@prelude//utils:type_defs.bzl", "is_dict", "is_list", "is_select")
 load("@shim//build_defs/lib:oss.bzl", "translate_target")
 
 prelude = native
-
-_C_SOURCE_EXTS = (".c",)
-
-_CPP_SOURCE_EXTS = (
-    ".cc",
-    ".cpp",
-)
-
-_SOURCE_EXTS = _C_SOURCE_EXTS + _CPP_SOURCE_EXTS
-
-# These header suffixes are used to logically group C/C++ source (e.g.
-# `foo/Bar.cpp`) with headers with the following suffixes (e.g. `foo/Bar.h` and
-# `foo/Bar-inl.tcc`), such that the source provides all implementation for
-# methods/classes declared in the headers.
-#
-# This is important for a couple reasons:
-# 1) Automatic dependencies: Tooling can use this property to automatically
-#    manage TARGETS dependencies by extracting `#include` references in sources
-#    and looking up the rules which "provide" them.
-# 2) Modules: This logical group can be combined into a standalone C/C++ module
-#    (when such support is available).
-_HEADER_SUFFIXES = (
-    ".h",
-    ".hpp",
-    ".tcc",
-    "-inl.h",
-    "-inl.hpp",
-    "-inl.tcc",
-    "-defs.h",
-    "-defs.hpp",
-    "-defs.tcc",
-)
 
 CPP_UNITTEST_DEPS = [
     "shim//third-party/googletest:cpp_unittest_main",
@@ -56,55 +21,6 @@ CPP_FOLLY_UNITTEST_DEPS = [
     "gh_facebook_folly//folly/test/common:test_main_lib",
     "gh_facebook_folly//folly/ext/buck2:test_ext",
 ]
-
-def _get_headers_from_sources(srcs):
-    """
-    Return the headers likely associated with the given sources
-
-    Args:
-        srcs: A list of strings representing files or build targets
-
-    Returns:
-        A list of header files corresponding to the list of sources. These files are
-        validated to exist based on glob()
-    """
-    split_srcs = [
-        paths.split_extension(src_filename)
-        for src_filename in [_get_src_filename(src) for src in srcs]
-        if "//" not in src_filename and not src_filename.startswith(":")
-    ]
-
-    # For e.g. foo.cpp grab a glob on foo.h, foo-inl.h, etc
-    headers = [base + header_ext for base, ext in split_srcs if ext in _SOURCE_EXTS for header_ext in _HEADER_SUFFIXES]
-
-    # Avoid a warning for an empty glob pattern if there are no headers.
-    return glob(headers) if headers else []
-
-def _get_src_filename(src):
-    """
-    Return filename from a potentilly tuple value entry in srcs attribute
-    """
-
-    if is_tuple(src):
-        s, _ = src
-        return s
-    return src
-
-def _update_headers_with_src_headers(src_headers, out_headers):
-    """
-    Helper function to update raw headers with headers from srcs
-    """
-    src_headers = list(src_headers.difference(out_headers))
-
-    # Looks simple, right? But if a header is explicitly added in, say, a
-    # dictionary mapping, we want to make sure to keep the original mapping
-    # and drop the F -> F mapping
-    if is_list(out_headers):
-        out_headers.extend(sorted(src_headers))
-    else:
-        # Let it throw AttributeError if update() can't be found neither
-        out_headers.update({k: k for k in src_headers})
-    return out_headers
 
 def _map_package_headers(headers):
     if headers == None or is_select(headers) or is_dict(headers):
@@ -137,7 +53,6 @@ def cpp_library(
     exported_external_deps = [],
     undefined_symbols = None,
     visibility = ["PUBLIC"],
-    auto_headers = None,
     modular_headers = None,
     labels = None,
     linker_flags = None,
@@ -171,21 +86,6 @@ def cpp_library(
     if labels != None and "oss_dependency" in labels:
         if oss_depends_on_folly:
             headers = [item.replace("//:", "//folly:") if item == "//:folly-config.h" else item for item in headers]
-    if is_select(srcs) and auto_headers == AutoHeaders.SOURCES:
-        # Validate `srcs` and `auto_headers` before the config check
-        fail(
-            "//{}:{}: `select` srcs cannot support AutoHeaders.SOURCES".format(base_path, name),
-        )
-    auto_headers = get_auto_headers(auto_headers)
-    if auto_headers == AutoHeaders.SOURCES and not is_select(srcs):
-        src_headers = set(_get_headers_from_sources(srcs))
-        if private_headers:
-            src_headers = src_headers.difference(set(private_headers))
-
-        headers = selects.apply(
-            headers,
-            partial(_update_headers_with_src_headers, src_headers),
-        )
     linker_flags = _combine_deps(linker_flags, exported_linker_flags)
     headers = _map_package_headers(headers)
     private_headers = _map_package_headers(private_headers)
@@ -252,25 +152,83 @@ def java_binary(name, jar_style = None, runtime = None, *args, **kwargs):
     _unused = (jar_style, runtime)  # @unused
     return prelude.java_binary(name = name, *args, **kwargs)
 
+# Attributes the fbcode rust macros accept and no prelude rust rule does: knobs
+# of the Meta build (autocargo, build-info stamping, allocators, ...) and the
+# ones the fbcode macros expand into further targets (`test_*`, `cxx_bridge`).
+# To regenerate: call each prelude rust rule with every parameter of the fbcode
+# `rust_library`, `rust_binary` and `rust_unittest` macros and collect the
+# "extra named parameter" errors. `external_deps` is deliberately not here:
+# dropping it would hide a missing dependency behind a compile error.
+_FBCODE_ONLY_RUST_ATTRS = (
+    "allocator",
+    "allow_jni_merging",
+    "allow_oss_build",
+    "autocargo",
+    "bolt_args_map",
+    "cpp_deps",
+    "cxx_bridge",
+    "cxx_bridge_compiler_flags",
+    "cxx_bridge_header",
+    "cxx_bridge_header_namespace",
+    "default_strip_mode",
+    "fbcode_skip_header_map",
+    "fbconfig_rule_type",
+    "keep_gpu_sections",
+    "late_build_info_stamping",
+    "miri",
+    "nodefaultlibs",
+    "part_of_sysroot",
+    "skip_autocargo_manifest",
+    "strip_mode",
+    "test_compatible_with",
+    "test_compile_env",
+    "test_contacts",
+    "test_deps",
+    "test_env",
+    "test_external_deps",
+    "test_features",
+    "test_incoming_transition",
+    "test_keep_gpu_sections",
+    "test_labels",
+    "test_link_group_map",
+    "test_link_style",
+    "test_linker_flags",
+    "test_mapped_srcs",
+    "test_miri_flags",
+    "test_named_deps",
+    "test_network_access",
+    "test_remote_execution",
+    "test_resources",
+    "test_run_env",
+    "test_rustc_flags",
+    "test_srcs",
+    "unittests",
+    "unittests_miri",
+    "unstable_plugin",
+    "versions",
+)
+
+def _drop_fbcode_only_rust_attrs(kwargs):
+    return {k: v for k, v in kwargs.items() if k not in _FBCODE_ONLY_RUST_ATTRS}
+
 def rust_library(
     name,
     edition = None,
     rustc_flags = [],
     deps = [],
     named_deps = None,
-    test_deps = None,
-    test_env = None,
-    autocargo = None,
-    unittests = None,
     mapped_srcs = {},
-    cpp_deps = None,
-    cxx_bridge = None,
+    resources = {},
+    compile_env = None,
     visibility = ["PUBLIC"],
     **kwargs,
 ):
-    _unused = (test_deps, test_env, named_deps, autocargo, unittests, visibility, cpp_deps, cxx_bridge)  # @unused
+    _unused = (named_deps, visibility)  # @unused
     deps = _fix_deps(deps)
+    if compile_env:
+        kwargs["env"] = compile_env
     mapped_srcs = _maybe_select_map(mapped_srcs, _fix_mapped_srcs)
+    resources = _maybe_select_map(resources, _fix_resources)
 
     # Reset visibility because internal and external paths are different.
     visibility = ["PUBLIC"]
@@ -282,25 +240,46 @@ def rust_library(
         deps = deps,
         visibility = visibility,
         mapped_srcs = mapped_srcs,
-        **kwargs,
+        resources = resources,
+        **_drop_fbcode_only_rust_attrs(kwargs),
     )
 
-def rust_binary(
-    name, edition = None, rustc_flags = [], deps = [], autocargo = None, unittests = None, allocator = None, default_strip_mode = None, visibility = ["PUBLIC"], **kwargs
-):
-    _unused = (unittests, allocator, default_strip_mode, autocargo)  # @unused
+def rust_binary(name, edition = None, rustc_flags = [], deps = [], resources = {}, compile_env = None, visibility = ["PUBLIC"], **kwargs):
     deps = _fix_deps(deps)
+    resources = _maybe_select_map(resources, _fix_resources)
+    if compile_env:
+        kwargs["env"] = compile_env
 
     # @lint-ignore BUCKLINT: avoid "Direct usage of native rules is not allowed."
     prelude.rust_binary(
-        name = name, edition = edition or _default_rust_edition(), rustc_flags = rustc_flags + [_CFG_BUCK_BUILD], deps = deps, visibility = visibility, **kwargs
+        name = name,
+        edition = edition or _default_rust_edition(),
+        rustc_flags = rustc_flags + [_CFG_BUCK_BUILD],
+        deps = deps,
+        resources = resources,
+        visibility = visibility,
+        **_drop_fbcode_only_rust_attrs(kwargs),
     )
 
-def rust_unittest(name, edition = None, rustc_flags = [], deps = [], visibility = ["PUBLIC"], **kwargs):
+def rust_unittest(name, edition = None, rustc_flags = [], deps = [], resources = {}, env = {}, compile_env = {}, run_env = {}, visibility = ["PUBLIC"], **kwargs):
     deps = _fix_deps(deps)
+    resources = _maybe_select_map(resources, _fix_resources)
+
+    # fbcode's `remote_execution = False` keeps a test off remote execution,
+    # which open source tests never use.
+    if kwargs.get("remote_execution") == False:
+        kwargs.pop("remote_execution")
 
     prelude.rust_test(
-        name = name, edition = edition or _default_rust_edition(), rustc_flags = rustc_flags + [_CFG_BUCK_BUILD], deps = deps, visibility = visibility, **kwargs
+        name = name,
+        edition = edition or _default_rust_edition(),
+        rustc_flags = rustc_flags + [_CFG_BUCK_BUILD],
+        deps = deps,
+        resources = resources,
+        env = _fix_env(compile_env or env),
+        run_env = _fix_env(run_env),
+        visibility = visibility,
+        **_drop_fbcode_only_rust_attrs(kwargs),
     )
 
 def rust_protobuf_library(
@@ -448,12 +427,55 @@ def _fix_mapped_srcs(xs: dict[str, str]):
     # it should be.
     return {translate_target(k): v for (k, v) in xs.items()}
 
+# The macros whose argument is a target, as in `$(location //foo:bar)`.
+_TARGET_MACROS = ["exe", "exe_target", "location", "location_exec"]
+
+def _fix_env(env):
+    return {k: _maybe_select_map(v, _fix_macros) for k, v in (env or {}).items()}
+
+def _fix_macros(value):
+    """Rewrites the targets of the macros in a string, as `_fix_deps` does deps."""
+    if type(value) != "string":
+        return value
+    out = []
+    rest = value
+    for _ in range(len(value)):
+        start = rest.find("$(")
+        if start == -1:
+            break
+        end = _closing_paren(rest, start + 1)
+        if end == -1:
+            break
+        macro, _, arg = rest[start + 2 : end].partition(" ")
+        if "$(" in arg:
+            arg = _fix_macros(arg)
+        elif macro in _TARGET_MACROS and arg:
+            arg = translate_target(arg.strip())
+        out.append(rest[:start] + "$(" + macro + (" " + arg if arg else "") + ")")
+        rest = rest[end + 1 :]
+    return "".join(out) + rest
+
+def _closing_paren(s, open_index):
+    """The index of the `)` that closes the `(` at `open_index`, or -1."""
+    depth = 0
+    for i in range(open_index, len(s)):
+        if s[i] == "(":
+            depth += 1
+        elif s[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
 def _fix_deps(xs):
     if is_select(xs):
         return select_map(xs, lambda child_targets: _fix_deps(child_targets))
     return map(translate_target, xs)
 
 def _fix_resources(resources):
+    if resources == None:
+        return {}
+
     if is_list(resources):
         return [translate_target(r) for r in resources]
 
